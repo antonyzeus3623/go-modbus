@@ -1,0 +1,351 @@
+package modbus
+
+import (
+	"encoding/binary"
+	"fmt"
+	"io"
+	"time"
+)
+
+const (
+	rtuMinSize = 4
+	rtuMaxSize = 256
+
+	rtuExceptionSize = 5
+)
+
+// RTUClientTcpHandler implements Packager and Transporter interface.
+type RTUClientTcpHandler struct {
+	rtuPackager
+	rtuTcpTransporter
+}
+
+// RTUClientUdpHandler implements Packager and Transporter interface.
+type RTUClientUdpHandler struct {
+	rtuPackager
+	rtuUdpTransporter
+}
+
+type RTUClientSerialHandler struct {
+	rtuPackager
+	rtuSerialTransporter
+}
+
+// NewRTUClientTcpHandler allocates and initializes a RTUClientTcpHandler.
+func NewRTUClientTcpHandler(address string) *RTUClientTcpHandler {
+	handler := &RTUClientTcpHandler{}
+	handler.Address = address
+	handler.Timeout = serialTimeout
+	handler.IdleTimeout = serialIdleTimeout
+	return handler
+}
+
+// NewRTUClientUdpHandler allocates and initializes a RTUClientUdpHandler.
+func NewRTUClientUdpHandler(address string) *RTUClientUdpHandler {
+	handler := &RTUClientUdpHandler{}
+	handler.Address = address
+	handler.Timeout = serialTimeout
+	return handler
+}
+
+// NewRTUClientSerialHandler allocates and initializes a RTUClientSerialHandler.
+func NewRTUClientSerialHandler(address string) *RTUClientSerialHandler {
+	handler := &RTUClientSerialHandler{}
+	handler.Address = address
+	handler.Timeout = serialTimeout
+	handler.IdleTimeout = serialIdleTimeout
+	return handler
+}
+
+// RTUClient creates RTU client with default handler and given connect string.
+func RTUClient(address, network string) Client {
+	if network == "tcp" {
+		handler := NewASCIIClientTcpHandler(address)
+		return NewClient(handler)
+	}
+	if network == "serial" {
+		handler := NewASCIIClientSerialHandler(address)
+		return NewClient(handler)
+	}
+	if network == "udp" {
+		handler := NewRTUClientUdpHandler(address)
+		return NewClient(handler)
+	}
+	return nil
+}
+
+// rtuPackager implements Packager interface.
+type rtuPackager struct {
+	SlaveId byte
+}
+
+// Encode encodes PDU in a RTU frame:
+//
+//	Slave Address   : 1 byte
+//	Function        : 1 byte
+//	Data            : 0 up to 252 bytes
+//	CRC             : 2 byte
+func (mb *rtuPackager) Encode(pdu *ProtocolDataUnit) (adu []byte, err error) {
+	length := len(pdu.Data) + 4
+	if length > rtuMaxSize {
+		err = fmt.Errorf("modbus: length of data '%v' must not be bigger than '%v'", length, rtuMaxSize)
+		return
+	}
+	adu = make([]byte, length)
+
+	adu[0] = mb.SlaveId
+	adu[1] = pdu.FunctionCode
+	copy(adu[2:], pdu.Data)
+
+	// Append crc
+	var crc crc
+	crc.reset().pushBytes(adu[0 : length-2])
+	checksum := crc.value()
+
+	adu[length-1] = byte(checksum >> 8)
+	adu[length-2] = byte(checksum)
+	return
+}
+
+// Verify verifies response length and slave id.
+func (mb *rtuPackager) Verify(aduRequest []byte, aduResponse []byte) (err error) {
+	length := len(aduResponse)
+	// Minimum size (including address, function and CRC)
+	if length < rtuMinSize {
+		err = fmt.Errorf("modbus: response length '%v' does not meet minimum '%v'", length, rtuMinSize)
+		return
+	}
+	// Slave address must match
+	if aduResponse[0] != aduRequest[0] {
+		err = fmt.Errorf("modbus: response slave id '%v' does not match request '%v'", aduResponse[0], aduRequest[0])
+		return
+	}
+	return
+}
+
+// Decode extracts PDU from RTU frame and verify CRC.
+func (mb *rtuPackager) Decode(adu []byte) (pdu *ProtocolDataUnit, err error) {
+	length := len(adu)
+	// Calculate checksum
+	var crc crc
+	crc.reset().pushBytes(adu[0 : length-2])
+	checksum := uint16(adu[length-1])<<8 | uint16(adu[length-2])
+	if checksum != crc.value() {
+		err = fmt.Errorf("modbus: response crc '%v' does not match expected '%v'", checksum, crc.value())
+		return
+	}
+	// Function code & data
+	pdu = &ProtocolDataUnit{}
+	pdu.FunctionCode = adu[1]
+	pdu.Data = adu[2 : length-2]
+	return
+}
+
+// rtuSerialTransporter implements Transporter interface.
+type rtuSerialTransporter struct {
+	serialPort
+}
+
+type rtuTcpTransporter struct {
+	tcpTransporter
+}
+
+type rtuUdpTransporter struct {
+	udpTransporter
+}
+
+func (mb *rtuSerialTransporter) Send(aduRequest []byte) (aduResponse []byte, err error) {
+	// Make sure port is connected
+	if err = mb.serialPort.connect(); err != nil {
+		return
+	}
+	// Start the timer to close when idle
+	mb.serialPort.lastActivity = time.Now()
+	mb.serialPort.startCloseTimer()
+
+	// Send the request
+	mb.serialPort.logf("modbus: sending % x\n", aduRequest)
+	if _, err = mb.port.Write(aduRequest); err != nil {
+		return
+	}
+	function := aduRequest[1]
+	functionFail := aduRequest[1] & 0x80
+	bytesToRead := calculateResponseLength(aduRequest)
+	time.Sleep(mb.calculateDelay(len(aduRequest) + bytesToRead))
+
+	var n int
+	var n1 int
+	var data [rtuMaxSize]byte
+	// We first read the minimum length and then read either the full package
+	// or the error package, depending on the error status (byte 2 of the response)
+	n, err = io.ReadAtLeast(mb.port, data[:], rtuMinSize)
+	if err != nil {
+		return
+	}
+	// if the function is correct
+	if data[1] == function {
+		// we read the rest of the bytes
+		if n < bytesToRead {
+			if bytesToRead > rtuMinSize && bytesToRead <= rtuMaxSize {
+				if bytesToRead > n {
+					n1, err = io.ReadFull(mb.port, data[n:bytesToRead])
+					n += n1
+				}
+			}
+		}
+	} else if data[1] == functionFail {
+		// for error we need to read 5 bytes
+		if n < rtuExceptionSize {
+			n1, err = io.ReadFull(mb.port, data[n:rtuExceptionSize])
+		}
+		n += n1
+	}
+
+	if err != nil {
+		return
+	}
+	aduResponse = data[:n]
+	mb.serialPort.logf("modbus: received % x\n", aduResponse)
+	return
+}
+
+// calculateDelay roughly calculates time needed for the next frame.
+// See MODBUS over Serial Line - Specification and Implementation Guide (page 13).
+func (mb *rtuSerialTransporter) calculateDelay(chars int) time.Duration {
+	var characterDelay, frameDelay int // us
+
+	if mb.BaudRate <= 0 || mb.BaudRate > 19200 {
+		characterDelay = 750
+		frameDelay = 1750
+	} else {
+		characterDelay = 15000000 / mb.BaudRate
+		frameDelay = 35000000 / mb.BaudRate
+	}
+	return time.Duration(characterDelay*chars+frameDelay) * time.Microsecond
+}
+
+func calculateResponseLength(adu []byte) int {
+	length := rtuMinSize
+	switch adu[1] {
+	case FuncCodeReadDiscreteInputs,
+		FuncCodeReadCoils:
+		count := int(binary.BigEndian.Uint16(adu[4:]))
+		length += 1 + count/8
+		if count%8 != 0 {
+			length++
+		}
+	case FuncCodeReadInputRegisters,
+		FuncCodeReadHoldingRegisters,
+		FuncCodeReadWriteMultipleRegisters:
+		count := int(binary.BigEndian.Uint16(adu[4:]))
+		length += 1 + count*2
+	case FuncCodeWriteSingleCoil,
+		FuncCodeWriteMultipleCoils,
+		FuncCodeWriteSingleRegister,
+		FuncCodeWriteMultipleRegisters:
+		length += 4
+	case FuncCodeMaskWriteRegister:
+		length += 6
+	case FuncCodeReadFIFOQueue:
+		// undetermined
+	default:
+	}
+	return length
+}
+
+func (mb *rtuTcpTransporter) Send(aduRequest []byte) (aduResponse []byte, err error) {
+	// Make sure port is connected
+	if err = mb.tcpTransporter.connect(); err != nil {
+		return
+	}
+	// Start the timer to close when idle
+	mb.tcpTransporter.lastActivity = time.Now()
+	mb.tcpTransporter.startCloseTimer()
+
+	// Send the request
+	mb.tcpTransporter.logf("modbus: sending % x\n", aduRequest)
+	if _, err = mb.conn.Write(aduRequest); err != nil {
+		return
+	}
+	function := aduRequest[1]
+	functionFail := aduRequest[1] & 0x80
+	bytesToRead := calculateResponseLength(aduRequest)
+	time.Sleep(mb.calculateDelay(len(aduRequest) + bytesToRead))
+
+	var n int
+	var n1 int
+	var data [rtuMaxSize]byte
+	// We first read the minimum length and then read either the full package
+	// or the error package, depending on the error status (byte 2 of the response)
+	n, err = io.ReadAtLeast(mb.conn, data[:], rtuMinSize)
+	if err != nil {
+		return
+	}
+	// if the function is correct
+	if data[1] == function {
+		// we read the rest of the bytes
+		if n < bytesToRead {
+			if bytesToRead > rtuMinSize && bytesToRead <= rtuMaxSize {
+				if bytesToRead > n {
+					n1, err = io.ReadFull(mb.conn, data[n:bytesToRead])
+					n += n1
+				}
+			}
+		}
+	} else if data[1] == functionFail {
+		// for error we need to read 5 bytes
+		if n < rtuExceptionSize {
+			n1, err = io.ReadFull(mb.conn, data[n:rtuExceptionSize])
+		}
+		n += n1
+	}
+
+	if err != nil {
+		return
+	}
+	aduResponse = data[:n]
+	mb.tcpTransporter.logf("modbus: received % x\n", aduResponse)
+	return
+}
+
+func (mb *rtuTcpTransporter) calculateDelay(chars int) time.Duration {
+	var characterDelay, frameDelay int // us
+	return time.Duration(characterDelay*chars+frameDelay) * time.Microsecond
+}
+
+// Send 发送RTU请求，并等待响应（UDP协议版）
+func (mb *rtuUdpTransporter) Send(aduRequest []byte) ([]byte, error) {
+	// 确保连接
+	if err := mb.connect(); err != nil {
+		return nil, err
+	}
+	// 设置超时
+	deadline := time.Now().Add(mb.Timeout)
+	if err := mb.conn.SetDeadline(deadline); err != nil {
+		return nil, err
+	}
+
+	// 发送请求
+	mb.udpTransporter.logf("modbus udp: sending % x\n", aduRequest)
+	_, err := mb.conn.Write(aduRequest)
+	if err != nil {
+		return nil, fmt.Errorf("udp write error: %w", err)
+	}
+
+	// 根据Response长度预估（这里假设最大长度广泛）
+	buffer := make([]byte, 256)
+	n, err := mb.conn.Read(buffer)
+	if err != nil {
+		return nil, fmt.Errorf("udp read error: %w", err)
+	}
+	response := buffer[:n]
+	mb.udpTransporter.logf("modbus udp: received % x\n", response)
+
+	return response, nil
+}
+
+// calculateDelay 计算延迟 模拟Serial RTU延迟
+func (mb *rtuUdpTransporter) calculateDelay(chars int) time.Duration {
+	var characterDelay, frameDelay int // us
+	return time.Duration(characterDelay*chars+frameDelay) * time.Microsecond
+}

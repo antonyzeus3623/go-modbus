@@ -1,0 +1,351 @@
+package modbus
+
+import (
+	"bytes"
+	"encoding/hex"
+	"fmt"
+	"net"
+	"time"
+)
+
+const (
+	asciiStart   = ":"
+	asciiEnd     = "\r\n"
+	asciiMinSize = 3
+	asciiMaxSize = 513
+
+	hexTable = "0123456789ABCDEF"
+)
+
+// ASCIIClientSerialHandler implements Packager and Transporter interface.
+type ASCIIClientSerialHandler struct {
+	asciiPackager
+	asciiSerialTransporter
+}
+
+// ASCIIClientTcpHandler 用来增加tcp ASCII
+type ASCIIClientTcpHandler struct {
+	asciiPackager
+	asciiTcpTransporter
+}
+
+// ASCIIClientUdpHandler implements Packager and Transporter interface.
+type ASCIIClientUdpHandler struct {
+	asciiPackager
+	asciiUdpTransporter
+}
+
+// NewASCIIClientTcpHandler allocates and initializes a ASCIIClientHandler.
+func NewASCIIClientTcpHandler(address string) *ASCIIClientTcpHandler {
+	handler := &ASCIIClientTcpHandler{}
+	handler.Address = address
+	handler.Timeout = serialTimeout
+	handler.IdleTimeout = serialIdleTimeout
+	return handler
+}
+
+// NewASCIIClientUdpHandler allocates and initializes a ASCIIClientUdpHandler.
+func NewASCIIClientUdpHandler(address string) *ASCIIClientUdpHandler {
+	handler := &ASCIIClientUdpHandler{}
+	handler.Address = address
+	handler.Timeout = serialTimeout
+	return handler
+}
+
+func NewASCIIClientSerialHandler(address string) *ASCIIClientSerialHandler {
+	handler := &ASCIIClientSerialHandler{}
+	handler.Address = address
+	handler.Timeout = serialTimeout
+	handler.IdleTimeout = serialIdleTimeout
+	return handler
+}
+
+// ASCIIClient creates ASCII client with default handler and given connect string.
+func ASCIIClient(address, network string) Client {
+	if network == "tcp" {
+		handler := NewASCIIClientTcpHandler(address)
+		return NewClient(handler)
+	}
+	if network == "serial" {
+		handler := NewASCIIClientSerialHandler(address)
+		return NewClient(handler)
+	}
+	if network == "udp" {
+		handler := NewASCIIClientUdpHandler(address)
+		return NewClient(handler)
+	}
+	return nil
+}
+
+// asciiPackager implements Packager interface.
+type asciiPackager struct {
+	SlaveId byte
+}
+
+// Encode encodes PDU in a ASCII frame:
+//
+//	Start           : 1 char
+//	Address         : 2 chars
+//	Function        : 2 chars
+//	Data            : 0 up to 2x252 chars
+//	LRC             : 2 chars
+//	End             : 2 chars
+func (mb *asciiPackager) Encode(pdu *ProtocolDataUnit) (adu []byte, err error) {
+	var buf bytes.Buffer
+
+	if _, err = buf.WriteString(asciiStart); err != nil {
+		return
+	}
+	if err = writeHex(&buf, []byte{mb.SlaveId, pdu.FunctionCode}); err != nil {
+		return
+	}
+	if err = writeHex(&buf, pdu.Data); err != nil {
+		return
+	}
+	// Exclude the beginning colon and terminating CRLF pair characters
+	var lrc lrc
+	lrc.reset()
+	lrc.pushByte(mb.SlaveId).pushByte(pdu.FunctionCode).pushBytes(pdu.Data)
+	if err = writeHex(&buf, []byte{lrc.value()}); err != nil {
+		return
+	}
+	if _, err = buf.WriteString(asciiEnd); err != nil {
+		return
+	}
+	adu = buf.Bytes()
+	return
+}
+
+// Verify verifies response length, frame boundary and slave id.
+func (mb *asciiPackager) Verify(aduRequest []byte, aduResponse []byte) (err error) {
+	length := len(aduResponse)
+	// Minimum size (including address, function and LRC)
+	if length < asciiMinSize+6 {
+		err = fmt.Errorf("modbus: response length '%v' does not meet minimum '%v'", length, 9)
+		return
+	}
+	// Length excluding colon must be an even number
+	if length%2 != 1 {
+		err = fmt.Errorf("modbus: response length '%v' is not an even number", length-1)
+		return
+	}
+	// First char must be a colon
+	str := string(aduResponse[0:len(asciiStart)])
+	if str != asciiStart {
+		err = fmt.Errorf("modbus: response frame '%v'... is not started with '%v'", str, asciiStart)
+		return
+	}
+	// 2 last chars must be \r\n
+	str = string(aduResponse[len(aduResponse)-len(asciiEnd):])
+	if str != asciiEnd {
+		err = fmt.Errorf("modbus: response frame ...'%v' is not ended with '%v'", str, asciiEnd)
+		return
+	}
+	// Slave id
+	responseVal, err := readHex(aduResponse[1:])
+	if err != nil {
+		return
+	}
+	requestVal, err := readHex(aduRequest[1:])
+	if err != nil {
+		return
+	}
+	if responseVal != requestVal {
+		err = fmt.Errorf("modbus: response slave id '%v' does not match request '%v'", responseVal, requestVal)
+		return
+	}
+	return
+}
+
+// Decode extracts PDU from ASCII frame and verify LRC.
+func (mb *asciiPackager) Decode(adu []byte) (pdu *ProtocolDataUnit, err error) {
+	pdu = &ProtocolDataUnit{}
+	// Slave address
+	address, err := readHex(adu[1:])
+	if err != nil {
+		return
+	}
+	// Function code
+	if pdu.FunctionCode, err = readHex(adu[3:]); err != nil {
+		return
+	}
+	// Data
+	dataEnd := len(adu) - 4
+	data := adu[5:dataEnd]
+	pdu.Data = make([]byte, hex.DecodedLen(len(data)))
+	if _, err = hex.Decode(pdu.Data, data); err != nil {
+		return
+	}
+	// LRC
+	lrcVal, err := readHex(adu[dataEnd:])
+	if err != nil {
+		return
+	}
+	// Calculate checksum
+	var lrc lrc
+	lrc.reset()
+	lrc.pushByte(address).pushByte(pdu.FunctionCode).pushBytes(pdu.Data)
+	if lrcVal != lrc.value() {
+		err = fmt.Errorf("modbus: response lrc '%v' does not match expected '%v'", lrcVal, lrc.value())
+		return
+	}
+	return
+}
+
+// asciiSerialTransporter implements Transporter interface.
+type asciiSerialTransporter struct {
+	serialPort
+}
+
+type asciiTcpTransporter struct {
+	tcpTransporter
+}
+
+type asciiUdpTransporter struct {
+	udpTransporter
+}
+
+func (mb *asciiSerialTransporter) Send(aduRequest []byte) (aduResponse []byte, err error) {
+	mb.serialPort.mu.Lock()
+	defer mb.serialPort.mu.Unlock()
+
+	// Make sure port is connected
+	if err = mb.serialPort.connect(); err != nil {
+		return
+	}
+	// Start the timer to close when idle
+	mb.serialPort.lastActivity = time.Now()
+	mb.serialPort.startCloseTimer()
+
+	// Send the request
+	mb.serialPort.logf("modbus: sending %q\n", aduRequest)
+	if _, err = mb.port.Write(aduRequest); err != nil {
+		return
+	}
+	// Get the response
+	var n int
+	var data [asciiMaxSize]byte
+	length := 0
+	for {
+		if n, err = mb.port.Read(data[length:]); err != nil {
+			return
+		}
+		length += n
+		if length >= asciiMaxSize || n == 0 {
+			break
+		}
+		// Expect end of frame in the data received
+		if length > asciiMinSize {
+			if string(data[length-len(asciiEnd):length]) == asciiEnd {
+				break
+			}
+		}
+	}
+	aduResponse = data[:length]
+	mb.serialPort.logf("modbus: received %q\n", aduResponse)
+	return
+}
+
+// writeHex encodes byte to string in hexadecimal, e.g. 0xA5 => "A5"
+// (encoding/hex only supports lowercase string).
+func writeHex(buf *bytes.Buffer, value []byte) (err error) {
+	var str [2]byte
+	for _, v := range value {
+		str[0] = hexTable[v>>4]
+		str[1] = hexTable[v&0x0F]
+
+		if _, err = buf.Write(str[:]); err != nil {
+			return
+		}
+	}
+	return
+}
+
+// readHex decodes hexa string to byte, e.g. "8C" => 0x8C.
+func readHex(data []byte) (value byte, err error) {
+	var dst [1]byte
+	if _, err = hex.Decode(dst[:], data[0:2]); err != nil {
+		return
+	}
+	value = dst[0]
+	return
+}
+
+func (mb *asciiTcpTransporter) Send(aduRequest []byte) (aduResponse []byte, err error) {
+	mb.tcpTransporter.mu.Lock()
+	defer mb.tcpTransporter.mu.Unlock()
+
+	// Make sure port is connected
+	if err = mb.tcpTransporter.connect(); err != nil {
+		return
+	}
+	// Start the timer to close when idle
+	mb.tcpTransporter.lastActivity = time.Now()
+	mb.tcpTransporter.startCloseTimer()
+
+	// Send the request
+	mb.tcpTransporter.logf("modbus: sending %q\n", aduRequest)
+	if _, err = mb.conn.Write(aduRequest); err != nil {
+		return
+	}
+	// Get the response
+	var n int
+	var data [asciiMaxSize]byte
+	length := 0
+	for {
+		if n, err = mb.conn.Read(data[length:]); err != nil {
+			return
+		}
+		length += n
+		if length >= asciiMaxSize || n == 0 {
+			break
+		}
+		// Expect end of frame in the data received
+		if length > asciiMinSize {
+			if string(data[length-len(asciiEnd):length]) == asciiEnd {
+				break
+			}
+		}
+	}
+	aduResponse = data[:length]
+	mb.tcpTransporter.logf("modbus: received %q\n", aduResponse)
+	return
+}
+
+func (mb *asciiUdpTransporter) Send(aduRequest []byte) (aduResponse []byte, err error) {
+	mb.udpTransporter.mu.Lock()
+	defer mb.udpTransporter.mu.Unlock()
+
+	// 确保UDP连接
+	if err = mb.udpTransporter.connect(); err != nil {
+		return
+	}
+	// 设置超时，避免阻塞过久
+	if err = mb.conn.SetDeadline(time.Now().Add(mb.Timeout)); err != nil {
+		return
+	}
+
+	// 发送请求
+	mb.udpTransporter.logf("modbus: sending %q\n", aduRequest)
+	if _, err = mb.conn.Write(aduRequest); err != nil {
+		return
+	}
+
+	// 接收响应
+	var data [asciiMaxSize]byte
+	var n int
+	n, _, err = mb.conn.(*net.UDPConn).ReadFromUDP(data[:])
+	if err != nil {
+		return
+	}
+	aduResponse = data[:n]
+
+	// 判断是否收到完整帧，ASCII帧以"\r\n"结尾
+	if len(aduResponse) < asciiMinSize+len(asciiEnd) || string(aduResponse[len(aduResponse)-len(asciiEnd):]) != asciiEnd {
+		err = fmt.Errorf("modbus: incomplete ascii frame received")
+		return
+	}
+
+	mb.udpTransporter.logf("modbus: received %q\n", aduResponse)
+	return
+}
